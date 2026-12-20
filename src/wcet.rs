@@ -52,6 +52,16 @@ pub fn get_timing_model(target: &CTarget) -> TargetTimingModel {
             call_overhead_cycles: 3,
             loop_overhead_cycles: 1,
         },
+        CTarget::Stm32Bare => TargetTimingModel {
+            name: "STM32F103 bare (Cortex-M3 @HSI)",
+            clock_mhz: 8, // 裸机 shim 不配 PLL, 默认 HSI 8MHz (flash 0 等待)
+            arith_cycles: 1,
+            mem_read_cycles: 1,
+            mem_write_cycles: 2,
+            branch_mispredict_cycles: 3,
+            call_overhead_cycles: 3,
+            loop_overhead_cycles: 1,
+        },
         CTarget::ArduinoAvr => TargetTimingModel {
             name: "ATmega328P (Arduino Uno)",
             clock_mhz: 16,

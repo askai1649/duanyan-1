@@ -84,7 +84,7 @@ impl Scheduler {
             CTarget::ArduinoAvr | CTarget::ArduinoArm => self.generate_arduino_wrappers(),
             CTarget::Stm32 => self.generate_stm32_wrappers(),
             CTarget::RaspberryPi => self.generate_rpi_wrappers(),
-            CTarget::Esp32S3Bare => String::new(), // 裸机无 RTOS, 不支持多任务
+            CTarget::Esp32S3Bare | CTarget::Stm32Bare => String::new(), // 裸机无 RTOS, 不支持多任务
         }
     }
 
@@ -95,7 +95,7 @@ impl Scheduler {
             CTarget::ArduinoAvr | CTarget::ArduinoArm => self.generate_arduino_init(),
             CTarget::Stm32 => self.generate_stm32_init(),
             CTarget::RaspberryPi => self.generate_rpi_init(),
-            CTarget::Esp32S3Bare => String::new(),
+            CTarget::Esp32S3Bare | CTarget::Stm32Bare => String::new(),
         }
     }
 

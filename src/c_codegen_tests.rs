@@ -22,6 +22,48 @@ use super::*;
     }
 
     #[test]
+    fn test_stm32_bare_blink() {
+        let c = compile_to_c("const led = GPIO.output(13); while (true) { led.high(); Timer.delay(100); led.low(); Timer.delay(100); }", CTarget::Stm32Bare);
+        assert!(c.contains("int main(void)"), "got: {}", c);
+        assert!(c.contains("duanyan_gpio_output(13)"), "got: {}", c);
+        assert!(c.contains("duanyan_delay_ms(100)"), "got: {}", c);
+        assert!(c.contains("0x40011000"), "got: {}", c);
+    }
+
+    #[test]
+    fn test_stm32_bare_console() {
+        let c = compile_to_c("console.log(\"hi\");", CTarget::Stm32Bare);
+        assert!(c.contains("duanyan_uart_puts(\"hi\\r\\n\");"), "got: {}", c);
+    }
+
+    #[test]
+    fn test_stm32_bare_adc_read() {
+        let c = compile_to_c("const soil = ADC.channel(0); while (true) { console.log(soil.read()); Timer.delay(500); }", CTarget::Stm32Bare);
+        assert!(c.contains("duanyan_adc_init(0)"), "got: {}", c);
+        assert!(c.contains("duanyan_adc_read(0)"), "got: {}", c);
+    }
+
+    #[test]
+    fn test_stm32_bare_readline() {
+        let c = compile_to_c("const led = GPIO.output(13); while (true) { const cmd = UART.readLine(); if (cmd.startsWith(\"ping\")) { console.log(\"pong\"); led.high(); } Timer.delay(10); }", CTarget::Stm32Bare);
+        assert!(c.contains("const char* cmd = duanyan_uart_readline();"), "readLine 应变换为 const char* 接收: {}", c);
+        assert!(c.contains("strncmp"), "startsWith 应生成 strncmp: {}", c);
+        assert!(c.contains("static int duanyan_uart_getc(void)"), "shim 应含 RX getc: {}", c);
+        assert!(c.contains("duanyan_rx_ring"), "RX 应走环形缓冲 (F103 无 RX FIFO, 轮询必溢出): {}", c);
+        assert!(c.contains("void USART1_IRQHandler(void)"), "应含 RXNE 中断服务: {}", c);
+        assert!(c.contains("(1u << 13) | (1u << 3) | (1u << 2)"), "CR1 应含 RE 使能 RX: {}", c);
+        assert!(!c.contains("UART.readLine()"), "不得发射未变换的 JS 调用: {}", c);
+    }
+
+    #[test]
+    fn test_readline_rejects_non_bare() {
+        let tokens = tokenize("const cmd = UART.readLine();").unwrap();
+        let ast = parse(&tokens).unwrap();
+        let res = generate_c_source(&ast, &CTarget::Stm32);
+        assert!(res.is_err(), "非裸机目标应拒收 UART.readLine");
+    }
+
+    #[test]
     fn test_width_u8_let() {
         let c = compile_to_c_widths("let r: u8 = 200;", CTarget::Esp32);
         assert!(c.contains("uint8_t r = (uint8_t)(200);"), "got: {}", c);

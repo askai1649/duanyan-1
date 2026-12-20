@@ -1,5 +1,33 @@
 //! ESP32-S3 裸机 HAL C 源码常量（任务 B1 从 c_codegen.rs 拆出，纯搬运）
 
+/// 裸机字符串 helper：-nostdlib 无 libc，strncmp/strlen 等需 freestanding 自实现
+/// （startsWith/endsWith/includes/length 生成的 C 调用依赖；签名与标准一致免 builtin 冲突）
+pub(super) const BARE_STRING_HELPERS: &str = r#"
+/* ===== DUANYAN bare-metal string helpers (freestanding, no libc) ===== */
+#include <stddef.h>
+static size_t strlen(const char* s) { const char* p = s; while (*p) p++; return (size_t)(p - s); }
+static int strcmp(const char* a, const char* b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+static int strncmp(const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != b[i]) return (int)(unsigned char)a[i] - (int)(unsigned char)b[i];
+        if (!a[i]) return 0;
+    }
+    return 0;
+}
+static char* strstr(const char* h, const char* n) {
+    if (!*n) return (char*)h;
+    for (; *h; h++) {
+        size_t i = 0;
+        while (n[i] && h[i] == n[i]) i++;
+        if (!n[i]) return (char*)h;
+    }
+    return 0;
+}
+"#;
+
 /// ESP32-S3 裸机 HAL (源自 DUANYAN 实测跑通的 led_on.c / gradient.c)
 /// 数据脚 GPIO48 (RGB_BUILTIN), 供电使能脚 GPIO47
 pub(super) const ESP32S3_BARE_HAL: &str = r#"
@@ -69,10 +97,34 @@ static void duanyan_uart_putc(char c) {
     DUANYAN_UART0_FIFO = (u32)c;
 }
 static void duanyan_uart_puts(const char *s) { while (*s) duanyan_uart_putc(*s++); }
+/* UART.init / UART.write 兼容口（codegen 发这两个名，规范承诺的 API）：
+ * 裸机 boot 已按 115200 初始化 UART0，init 为空操作兼容口；write 走 puts */
+static void duanyan_uart_init(int baud) { (void)baud; }
+static void duanyan_uart_write(const char *s) { duanyan_uart_puts(s); }
 static void duanyan_uart_num(u32 v) {
     char tmp[10]; int t = 0;
     do { tmp[t++] = (char)('0' + (v % 10)); v /= 10; } while (v > 0);
     while (t > 0) duanyan_uart_putc(tmp[--t]);
+}
+/* UART0 RX：读一字节，无数据返回 -1。RX FIFO 计数＝STATUS[9:0]，读 FIFO 低字节弹出 */
+static int duanyan_uart_getc(void) {
+    if ((DUANYAN_UART0_STATUS & 0x3FF) == 0) return -1;
+    return (int)(DUANYAN_UART0_FIFO & 0xFF);
+}
+/* 行读取（非阻塞）：逐字节累积到静态缓冲，遇 \r/\n 返回完整行；无完整行返回 ""。
+ * 主循环轮询调用；网站「发送」写入 cmd+\r\n，一轮即可收齐一行 */
+static const char* duanyan_uart_readline(void) {
+    static char line[64];
+    static int idx = 0;
+    int c;
+    while ((c = duanyan_uart_getc()) >= 0) {
+        if (c == '\n' || c == '\r') {
+            if (idx > 0) { line[idx] = 0; idx = 0; return line; }
+        } else if (idx < 63) {
+            line[idx++] = (char)c;
+        }
+    }
+    return "";
 }
 static u32 duanyan_timer_now(void) { DUANYAN_TIMG0_T0UPDATE = 1; return DUANYAN_TIMG0_T0LO; }
 static void duanyan_wait_ticks(u32 start, u32 ticks) {
@@ -186,8 +238,11 @@ static void duanyan_rgb_hue(int pos) {
 }
 /* ADC1 初始化 (实测验证序列, 源自 yl69.c 探针)。由 boot_init 无条件调用:
  * ★实测教训: 不能用 static 标志做懒初始化——零初值 static 会进 .bss,
- * 裸机镜像若不清 .bss 则标志为随机值, init 被静默跳过 (YL-69 首烧实证) */
-static void duanyan_adc_init(void) {
+ * 裸机镜像若不清 .bss 则标志为随机值, init 被静默跳过 (YL-69 首烧实证)
+ * 参数为 GPIO 号 (codegen 对 ADC.channel(n) 统一发 init(n)): 初始化是
+ * 控制器级的, 通道衰减在 adc_read 里每次设置, 故忽略参数; 重复调用幂等 */
+static void duanyan_adc_init(int gpio) {
+    (void)gpio;
     DUANYAN_PERIP_CLK_EN0 |= (1u << 29);        /* APB 总线时钟 (保险) */
     DUANYAN_REG(0x600C0038) |= (1u << 29);      /* 探针 yl69.c 实测用的保险地址, 两处都写 */
     DUANYAN_SENS_CLK_GATE |= (1u << 30);        /* ★ saradc_clk_en: 不开则 done 永不置位 */
@@ -250,9 +305,167 @@ static void duanyan_boot_init(void) {
     /* 数据脚 GPIO48 由 RMT 外设驱动 (软件模拟在低 CPU 频率下波形畸变) */
     duanyan_rmt_init();
     /* ADC1 控制器初始化 (RTC oneshot, 不用不影响) */
-    duanyan_adc_init();
+    duanyan_adc_init(0);
     duanyan_uart_puts("[DUANYAN-OK] duanyan bare boot (RMT) tpu=");
     duanyan_uart_num(_duanyan_ticks_per_us);
     duanyan_uart_puts("\r\n");
+}
+"#;
+
+/// STM32F103C8T6 裸机 HAL (寄存器级, 无 HAL 库依赖; 2026-12-16 真机跑通)
+/// 引脚映射: 0-12=PA0-12, 13=PC13(板载 LED), 14-15=PC14-15, 16-31=PB0-15, 32-44=PC0-12
+/// (PA13/PA14 系 SWD 调试脚, 映射不暴露防误占)
+/// USART 开机自适应: 探 USART1(PA9, CH340 板挂此) 健康则用之, 否则回 USART2(PA2)
+/// 115200 @8MHz 全 duplex (RX: PA10/PA3 浮空默认); ADC1=PA0-PA7 12bit
+/// (三板矩阵 2026-12-19: 旧板 U1 死 U2 活 / 新板 U1 活 U2 死 / 第三板双活;
+///  旧 shim BRR/CR1 地址写反致 TE 从未使能、串口全板哑火, 本刀一并修正;
+///  UART.readLine 已扩至本目标: RXNE 中断＋环形缓冲收字节 (F103 无 RX FIFO,
+///  纯轮询在主循环延时窗必溢出丢字节——真机实测 led off 0/5 而短令偶存),
+///  getc 从环取, readline 走自适应 base, CR1 含 RE|RXNEIE)
+pub(super) const STM32F103_BARE_HAL: &str = r#"
+/* ===== DUANYAN STM32F103 bare-metal HAL (register-level) ===== */
+typedef unsigned int u32;
+typedef unsigned char u8;
+#define DUANYAN_REG(addr) (*(volatile u32 *)(addr))
+#define DUANYAN_RCC_APB2ENR DUANYAN_REG(0x40021018)
+
+static volatile u32 *duanyan_gpio_base(int pin) {
+    if (pin >= 16 && pin <= 31) return (volatile u32 *)0x40010C00; /* GPIOB */
+    if (pin >= 13 && pin <= 15) return (volatile u32 *)0x40011000; /* GPIOC (13=PC13 LED) */
+    if (pin >= 32 && pin <= 44) return (volatile u32 *)0x40011000; /* GPIOC */
+    return (volatile u32 *)0x40010800;                             /* GPIOA 0-12 */
+}
+static int duanyan_gpio_bit(int pin) {
+    if (pin >= 16 && pin <= 31) return pin - 16;
+    if (pin >= 32 && pin <= 44) return pin - 32;
+    return pin; /* 0-12 PAx; 13-15 PCx */
+}
+static void duanyan_gpio_clk(int pin) {
+    if (pin <= 12) DUANYAN_RCC_APB2ENR |= (1u << 2);                 /* IOPA */
+    else if (pin <= 15 || pin >= 32) DUANYAN_RCC_APB2ENR |= (1u << 4); /* IOPC */
+    else DUANYAN_RCC_APB2ENR |= (1u << 3);                           /* IOPB */
+}
+static void duanyan_gpio_mode(int pin, u32 mode4) {
+    volatile u32 *base = duanyan_gpio_base(pin);
+    int b = duanyan_gpio_bit(pin);
+    duanyan_gpio_clk(pin);
+    volatile u32 *cr = base + (b < 8 ? 0 : 1);  /* CRL=0x00 CRH=0x04 */
+    int sh = (b % 8) * 4;
+    *cr = (*cr & ~(0xFu << sh)) | (mode4 << sh);
+}
+static void duanyan_gpio_output(int pin) { duanyan_gpio_mode(pin, 0x2); } /* 2MHz 推挽 */
+static void duanyan_gpio_high(int pin) { duanyan_gpio_base(pin)[4] = 1u << duanyan_gpio_bit(pin); } /* BSRR */
+static void duanyan_gpio_low(int pin)  { duanyan_gpio_base(pin)[5] = 1u << duanyan_gpio_bit(pin); } /* BRR */
+static int duanyan_gpio_read(int pin)  { return (int)((duanyan_gpio_base(pin)[2] >> duanyan_gpio_bit(pin)) & 1u); } /* IDR */
+static void duanyan_gpio_input_none(int pin) { duanyan_gpio_mode(pin, 0x4); }   /* 浮空 */
+static void duanyan_gpio_input_pullup(int pin) { duanyan_gpio_mode(pin, 0x8); duanyan_gpio_high(pin); } /* 上拉: ODR=1 */
+static void duanyan_delay_ms(int n) { for (volatile u32 i = (u32)n * 1600u; i; i--) __asm__("nop"); } /* ~1ms @HSI 8MHz */
+
+/* USART 开机自适应: 先探 USART1 (PA9, CH340/Type-C 板挂此), TXE 活则用之;
+   否则回 USART2 (PA2)。BRR/CR1 地址修正 (旧 shim 写反致 TE 从未使能) */
+static volatile u32 *duanyan_uart_base = (volatile u32 *)0x40004400;
+/* RX 环形缓冲＋RXNE 中断: F103 无 RX FIFO, 主循环延时窗内连续字节必溢出 (ORE) 丢字节,
+   中断收字节独立于主循环节奏 (真机 2026-12-19 实测揪出) */
+static volatile u8 duanyan_rx_ring[64];
+static volatile u32 duanyan_rx_head = 0;
+static volatile u32 duanyan_rx_tail = 0;
+static void duanyan_uart_rx_isr(void) {
+    volatile u32 *u = duanyan_uart_base;
+    u32 sr = u[0];
+    if (sr & 0x20) {                                 /* RXNE (ORE 时亦置): 读 DR 弹出并清 ORE */
+        u8 c = (u8)(u[1] & 0xFF);
+        u32 h = (duanyan_rx_head + 1u) & 63u;
+        if (h != duanyan_rx_tail) { duanyan_rx_ring[duanyan_rx_head] = c; duanyan_rx_head = h; }
+    }
+}
+void USART1_IRQHandler(void) { duanyan_uart_rx_isr(); }  /* startup.s 向量表 IRQ37 位 */
+void USART2_IRQHandler(void) { duanyan_uart_rx_isr(); }  /* IRQ38 位 */
+static void duanyan_uart_init(void) {
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    DUANYAN_RCC_APB2ENR |= (1u << 2);                /* IOPA */
+    DUANYAN_RCC_APB2ENR |= (1u << 14);               /* USART1 */
+    volatile u32 *crh = (volatile u32 *)0x40010804;
+    *crh = (*crh & ~(0xFu << 4)) | (0xBu << 4);      /* PA9 复用推挽 50MHz */
+    DUANYAN_REG(0x40013808) = 0x45;                  /* BRR APB2 8MHz/115200≈69 */
+    DUANYAN_REG(0x4001380C) = (1u << 13) | (1u << 3) | (1u << 2); /* CR1 UE|TE|RE (RX=PA10 浮空默认) */
+    u32 ok = 0;
+    for (u32 g = 0; g < 100000u; g++) { if (DUANYAN_REG(0x40013800) & 0x80) { ok = 1; break; } }
+    if (ok) { duanyan_uart_base = (volatile u32 *)0x40013800; }
+    else {
+        /* USART1 坏死 (旧板): 回 USART2 PA2 */
+        DUANYAN_REG(0x4002101C) |= (1u << 17);       /* APB1ENR USART2 */
+        volatile u32 *crl = (volatile u32 *)0x40010800;
+        *crl = (*crl & ~(0xFu << 8)) | (0xBu << 8);  /* PA2 复用推挽 50MHz */
+        DUANYAN_REG(0x40004408) = 0x45;              /* BRR APB1 8MHz/115200 (PPRE1 复位=/1) */
+        DUANYAN_REG(0x4000440C) = (1u << 13) | (1u << 3) | (1u << 2); /* CR1 UE|TE|RE (RX=PA3 浮空默认) */
+        duanyan_uart_base = (volatile u32 *)0x40004400;
+    }
+    /* RXNE 中断使能: 选定口才开, 坏死口不扰 */
+    duanyan_uart_base[3] |= (1u << 5);               /* CR1 RXNEIE */
+    if (ok) DUANYAN_REG(0xE000E104) |= (1u << 5);    /* NVIC ISER1: USART1=IRQ37 */
+    else    DUANYAN_REG(0xE000E104) |= (1u << 6);    /* NVIC ISER1: USART2=IRQ38 */
+}
+static void duanyan_uart_putc(char c) {
+    duanyan_uart_init();
+    volatile u32 *u = duanyan_uart_base;
+    /* TXE 有界候: 串口异常时不拖死主程序 (GPIO/ADC 照常跑) */
+    for (u32 g = 0; g < 100000u && !(u[0] & 0x80); g++) { }
+    u[1] = (u8)c;                                    /* DR */
+}
+static void duanyan_uart_puts(const char *s) { while (*s) duanyan_uart_putc(*s++); }
+static void duanyan_uart_num(int v) {
+    char b[12]; int i = 0;
+    if (v < 0) { duanyan_uart_putc('-'); v = -v; }
+    do { b[i++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (i) duanyan_uart_putc(b[--i]);
+}
+/* RX：从环形缓冲取一字节，无数据返回 -1（中断已收好, 与主循环延时解耦） */
+static int duanyan_uart_getc(void) {
+    duanyan_uart_init();
+    if (duanyan_rx_tail == duanyan_rx_head) return -1;
+    u8 c = duanyan_rx_ring[duanyan_rx_tail];
+    duanyan_rx_tail = (duanyan_rx_tail + 1u) & 63u;
+    return (int)c;
+}
+/* 行读取（非阻塞）：语义与 ESP32-S3 版一致——逐字节累积到静态缓冲，
+ * 遇 \r/\n 返回完整行；无完整行返回 ""。主循环轮询；发送端写 cmd+\r\n 一轮收齐 */
+static const char* duanyan_uart_readline(void) {
+    static char line[64];
+    static int idx = 0;
+    int c;
+    while ((c = duanyan_uart_getc()) >= 0) {
+        if (c == '\n' || c == '\r') {
+            if (idx > 0) { line[idx] = 0; idx = 0; return line; }
+        } else if (idx < 63) {
+            line[idx++] = (char)c;
+        }
+    }
+    return "";
+}
+
+/* ADC1 PA0-PA7 单次转换 12bit */
+static void duanyan_adc_init(int ch) {
+    DUANYAN_RCC_APB2ENR |= (1u << 2) | (1u << 9);    /* IOPA + ADC1 */
+    ((volatile u32 *)0x40010800)[0] &= ~(0xFu << (ch * 4)); /* CRL 模拟输入 */
+    DUANYAN_REG(0x40012408) = 1;                     /* CR2 ADON */
+    duanyan_delay_ms(1);
+    DUANYAN_REG(0x40012408) |= (1u << 3);            /* RSTCAL */
+    while (DUANYAN_REG(0x40012408) & (1u << 3)) { }
+    DUANYAN_REG(0x40012408) |= (1u << 2);            /* CAL */
+    while (DUANYAN_REG(0x40012408) & (1u << 2)) { }
+    DUANYAN_REG(0x40012410) = (7u << (ch * 3));      /* SMPR2 239.5 cycles */
+    DUANYAN_REG(0x40012434) = (u32)ch;               /* SQR3 首转换 */
+    DUANYAN_REG(0x4001242C) = 0;                     /* SQR1 1 转换 */
+}
+static int duanyan_adc_read(int ch) {
+    (void)ch;
+    DUANYAN_REG(0x40012408) |= 1;                    /* ADON 再置＝启动 */
+    while (!(DUANYAN_REG(0x40012400) & 2)) { }       /* EOC */
+    return (int)(DUANYAN_REG(0x4001244C) & 0xFFF);   /* DR */
+}
+static void duanyan_boot_init(void) {
+    duanyan_uart_puts("[DUANYAN-OK] stm32f103 bare boot (HSI 8MHz)\r\n");
 }
 "#;

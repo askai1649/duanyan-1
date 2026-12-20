@@ -169,7 +169,7 @@ impl PeripheralLatencyModel {
     pub fn for_target(target: &CTarget) -> Self {
         match target {
             CTarget::Esp32 | CTarget::Esp32S3Bare => Self::esp32(),
-            CTarget::Stm32 => Self::stm32f1(),
+            CTarget::Stm32 | CTarget::Stm32Bare => Self::stm32f1(),
             CTarget::ArduinoAvr => Self::arduino_avr(),
             CTarget::ArduinoArm => Self::stm32f1(), // SAMD21 类似
             CTarget::RaspberryPi => Self {
@@ -227,7 +227,7 @@ impl InterruptAnalyzer {
     pub fn new(target: &CTarget) -> Self {
         let entry_latency = match target {
             CTarget::Esp32 | CTarget::Esp32S3Bare => 16,      // Xtensa: ~16 cycles interrupt entry
-            CTarget::Stm32 => 12,      // Cortex-M: 12 cycles (stacking)
+            CTarget::Stm32 | CTarget::Stm32Bare => 12,      // Cortex-M: 12 cycles (stacking)
             CTarget::ArduinoAvr => 4,  // AVR: 4 cycles
             CTarget::ArduinoArm => 12,
             CTarget::RaspberryPi => 20, // Linux: 不确定，取保守值

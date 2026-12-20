@@ -22,6 +22,8 @@ pub enum CTarget {
     RaspberryPi,
     /// ESP32-S3 裸机 (无 ESP-IDF): 寄存器级 HAL, 直出可烧录镜像
     Esp32S3Bare,
+    /// STM32F103 裸机 (无 HAL 库): 寄存器级 shim, 直出可烧录 bin (openocd/ST-LINK)
+    Stm32Bare,
 }
 
 impl CTarget {
@@ -32,6 +34,7 @@ impl CTarget {
             // v1.6 P3: DUANYAN 脊髄端 (脑体分离: Pi=脑, S3=脊髄) — 复用裸机镜像路径 + Mode-B 应答骨架
             "duanyan-spine" | "spine" => Some(Self::Esp32S3Bare),
             "stm32" => Some(Self::Stm32),
+            "stm32-bare" | "stm32f103" | "stm32f103c8" => Some(Self::Stm32Bare),
             "arduino-avr" | "arduino" => Some(Self::ArduinoAvr),
             "arduino-arm" => Some(Self::ArduinoArm),
             "rpi" | "raspberry" => Some(Self::RaspberryPi),
@@ -59,6 +62,8 @@ struct CCodeGenerator {
     hoisted_functions: Vec<String>,
     /// GPIO 引脚跟踪 (变量名 → pin号)
     gpio_pins: Vec<(String, String)>,
+    /// ADC 通道跟踪 (变量名 → 通道号)
+    adc_pins: Vec<(String, String)>,
     /// 是否有 WiFi 使用
     uses_wifi: bool,
     /// 是否有 AI 使用 (Phase F)
@@ -101,6 +106,8 @@ struct CCodeGenerator {
 
 mod hal;
 use hal::ESP32S3_BARE_HAL;
+use hal::STM32F103_BARE_HAL;
+use hal::BARE_STRING_HELPERS;
 mod ext;
 mod hw_helpers;
 
@@ -163,6 +170,7 @@ impl CCodeGenerator {
             arrow_counter: 0,
             hoisted_functions: Vec::new(),
             gpio_pins: Vec::new(),
+            adc_pins: Vec::new(),
             uses_wifi: false,
             uses_ai: false,
             promise_counter: 0,
@@ -451,6 +459,13 @@ impl CCodeGenerator {
             self.output.push_str(&main_body);
             self.output.push_str("    for (;;) { }\n");
             self.output.push_str("}\n");
+        } else if self.target == CTarget::Stm32Bare {
+            // 裸机: main 入口 (startup.s 复位向量调 main), 无限循环兜底
+            self.output.push_str("int main(void)\n{\n");
+            self.output.push_str("    duanyan_boot_init();\n");
+            self.output.push_str(&main_body);
+            self.output.push_str("    for (;;) { }\n");
+            self.output.push_str("}\n");
         } else if self.target == CTarget::Esp32 {
             self.output.push_str("void app_main(void)\n{\n");
             self.output.push_str(&main_body);
@@ -568,7 +583,10 @@ impl CCodeGenerator {
             if self.needs_stdio {
                 self.output.push_str("#include <stdio.h>\n");
             }
-            if self.needs_string {
+            if self.needs_string
+                && !matches!(self.target, CTarget::Esp32S3Bare | CTarget::Stm32Bare)
+            {
+                // 裸机目标 -nostdlib 无 libc：不引 <string.h>，改发 freestanding helper（见下方 HAL 后）
                 self.output.push_str("#include <string.h>\n");
             }
         }
@@ -577,6 +595,16 @@ impl CCodeGenerator {
             CTarget::Esp32S3Bare => {
                 self.output.push_str("#include <stdint.h>\n");
                 self.output.push_str(ESP32S3_BARE_HAL);
+                if self.needs_string {
+                    self.output.push_str(BARE_STRING_HELPERS);
+                }
+            }
+            CTarget::Stm32Bare => {
+                self.output.push_str("#include <stdint.h>\n");
+                self.output.push_str(STM32F103_BARE_HAL);
+                if self.needs_string {
+                    self.output.push_str(BARE_STRING_HELPERS);
+                }
             }
             CTarget::Esp32 => {
                 self.output.push_str("#include \"freertos/FreeRTOS.h\"\n");
@@ -833,8 +861,14 @@ impl CCodeGenerator {
                     }
                     if call_name == "ADC.channel" {
                         let ch = self.generate_expr(&args[0])?;
+                        self.adc_pins.push((name.clone(), ch.clone()));
                         return Ok(format!("{}int32_t {} = {}; duanyan_adc_init({});\n", pad, name, ch, ch));
                     }
+                }
+                // 字符串返回表达式（UART.readLine / Chip 字符串口 / 字面量）→ const char*，免被默认 int32_t 截断指针
+                if self.is_string_expr(value) {
+                    self.needs_string = true;
+                    return Ok(format!("{}const char* {} = {};\n", pad, name, c_expr));
                 }
                 // 扩展 1: 宽度安全整数 — 按旁路表发射 uintN_t/intN_t + 截断
                 if let Expr::Number(n) = value {
@@ -867,7 +901,35 @@ impl CCodeGenerator {
                         return self.emit_array_hof(Some(name.clone()), &arr, len, &method, args);
                     }
                 }
+                // 硬件 API const 绑定（与 Let 分支同规格；历史缺口：const 曾漏接致原生调用直emit）
+                if let Expr::Call { name: call_name, args } = value {
+                    if call_name == "GPIO.output" {
+                        let pin_expr = self.generate_expr(&args[0])?;
+                        self.gpio_pins.push((name.clone(), pin_expr.clone()));
+                        return Ok(format!("{}const int32_t {} = {}; duanyan_gpio_output({});\n", pad, name, pin_expr, pin_expr));
+                    }
+                    if call_name == "GPIO.input" {
+                        let pull = if args.len() > 1 { "pullup" } else { "none" };
+                        let pin_expr = self.generate_expr(&args[0])?;
+                        self.gpio_pins.push((name.clone(), pin_expr.clone()));
+                        return Ok(format!("{}const int32_t {} = {}; duanyan_gpio_input_{}({});\n", pad, name, pin_expr, pull, pin_expr));
+                    }
+                    if call_name == "PWM.output" {
+                        let pin = self.generate_expr(&args[0])?;
+                        let freq = if args.len() > 1 { self.generate_expr(&args[1])? } else { "1000".to_string() };
+                        return Ok(format!("{}const int32_t {} = duanyan_pwm_output({}, {});\n", pad, name, pin, freq));
+                    }
+                    if call_name == "ADC.channel" {
+                        let ch = self.generate_expr(&args[0])?;
+                        self.adc_pins.push((name.clone(), ch.clone()));
+                        return Ok(format!("{}const int32_t {} = {}; duanyan_adc_init({});\n", pad, name, ch, ch));
+                    }
+                }
                 let c_expr = self.generate_expr(value)?;
+                if self.is_string_expr(value) {
+                    self.needs_string = true;
+                    return Ok(format!("{}const char* {} = {};\n", pad, name, c_expr));
+                }
                 if let Expr::Number(n) = value {
                     self.lint_width_literal(name, *n)?;
                 }
@@ -1010,7 +1072,7 @@ impl CCodeGenerator {
     /// 生成 console.log
     fn generate_console_log(&mut self, args: &[Expr], pad: &str) -> Result<String, String> {
         // 裸机目标: 用 UART0 输出 (无 stdio)
-        if self.target == CTarget::Esp32S3Bare {
+        if matches!(self.target, CTarget::Esp32S3Bare | CTarget::Stm32Bare) {
             let mut code = String::new();
             for arg in args {
                 match arg {
@@ -1136,6 +1198,9 @@ impl CCodeGenerator {
                         if let Some(pin) = self.find_gpio_pin(var) {
                             return Ok(Some(format!("duanyan_gpio_read({})", pin)));
                         }
+                        if let Some(ch) = self.find_adc_channel(var) {
+                            return Ok(Some(format!("duanyan_adc_read({})", ch)));
+                        }
                     }
                     // Phase 4: Chip Info API (duanyan:esp32) — 无参调用
                     "Chip.modelName" | "Chip.model" => {
@@ -1176,6 +1241,13 @@ impl CCodeGenerator {
                     "ModeB.armHome" => {
                         return Ok(Some("_duanyan_modeb_arm_home();".to_string()));
                     }
+                    // UART.readLine() 无参 → 非阻塞行读取（ESP32-S3 / STM32F103 裸机）
+                    "UART.readLine" => {
+                        if !matches!(self.target, CTarget::Esp32S3Bare | CTarget::Stm32Bare) {
+                            return Err("UART.readLine 当前仅支持裸机目标（esp32s3-bare / stm32-bare）".to_string());
+                        }
+                        return Ok(Some("duanyan_uart_readline()".to_string()));
+                    }
                     _ => {}
                 }
                 // 有参数的调用
@@ -1213,7 +1285,7 @@ impl CCodeGenerator {
                         }
                         "Timer.delay" => {
                             match self.target {
-                                CTarget::Esp32S3Bare => {
+                                CTarget::Esp32S3Bare | CTarget::Stm32Bare => {
                                     return Ok(Some(format!("duanyan_delay_ms({});", first_arg)));
                                 }
                                 CTarget::Esp32 => {
@@ -1385,11 +1457,20 @@ impl CCodeGenerator {
         None
     }
 
+    fn find_adc_channel(&self, var_name: &str) -> Option<String> {
+        for (name, ch) in &self.adc_pins {
+            if name == var_name {
+                return Some(ch.clone());
+            }
+        }
+        None
+    }
+
     /// Phase 4: 判断表达式是否返回字符串 (const char*)
     fn is_string_expr(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Call { name, .. } => {
-                matches!(name.as_str(), "Chip.modelName" | "Chip.model" | "Chip.sdkVersion" | "Chip.deviceId" | "Chip.mac")
+                matches!(name.as_str(), "Chip.modelName" | "Chip.model" | "Chip.sdkVersion" | "Chip.deviceId" | "Chip.mac" | "UART.readLine")
             }
             Expr::StringLit(_) => true,
             _ => false,
