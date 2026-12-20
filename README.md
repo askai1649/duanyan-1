@@ -34,7 +34,6 @@ Write standard JavaScript/TypeScript. Compile to bare-metal firmware. Flash to r
 | Arduino (Uno/Nano/Mega) | Arduino `.ino` | ✅ |
 | STM32 (F103) | Makefile + OpenOCD | ✅ |
 | Raspberry Pi | Native C + Makefile | ✅ |
-| COUNPRE64 | Custom 64-bit ISA machine code | Archived (internal archive, unmaintained) |
 
 ## Quick Start
 
