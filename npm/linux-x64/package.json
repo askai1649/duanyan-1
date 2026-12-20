@@ -1,6 +1,6 @@
 {
   "name": "@duanyan-lang/duanyan-linux-x64",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "Prebuilt duanyan binary for linux-x64 (internal platform package of @duanyan-lang/duanyan)",
   "license": "MIT",
   "repository": {

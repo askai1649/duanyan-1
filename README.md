@@ -8,13 +8,13 @@
 
 ## 🔗 Links
 
-- Homepage: https://duanyan-lang.com
-- Documentation: https://duanyan.dev
-- Community: https://duanyan.org
+- Repository: https://github.com/duanyan-lang/duanyan
+- Releases: https://github.com/duanyan-lang/duanyan/releases
+- Official website: coming soon (not yet live)
 
 ## ✨ What is Duanyan
 
-Duanyan (锻言) compiles JavaScript down to runnable code for embedded hardware, FPGA and edge decision engines.
+Duanyan (锻言) compiles JavaScript down to runnable code for embedded hardware and edge decision engines.
 It connects JS ecosystem directly to your hardware, for robotics, IoT and local-side intelligent decision.
 
 锻言打通 JavaScript 生态与底层硬件，面向机器人、物联网、本地端侧智能决策场景，把 JS 编译成可在硬件上运行的目标代码。
@@ -34,7 +34,7 @@ Write standard JavaScript/TypeScript. Compile to bare-metal firmware. Flash to r
 | Arduino (Uno/Nano/Mega) | Arduino `.ino` | ✅ |
 | STM32 (F103) | Makefile + OpenOCD | ✅ |
 | Raspberry Pi | Native C + Makefile | ✅ |
-| COUNPRE64 | Custom 64-bit ISA machine code | ✅ |
+| COUNPRE64 | Custom 64-bit ISA machine code | Archived (internal archive, unmaintained) |
 
 ## Quick Start
 
@@ -146,7 +146,7 @@ That's it. No C. No toolchain setup. No SDK.
 
 - **Zero learning curve** — Write standard JS/TS, no proprietary syntax
 - **Not a JS VM — true AOT to machine code** — Compiles JS/TS source directly to native hardware machine code at build time; no on-device interpreter, VM, or GC. Unlike Espruino / Moddable (XS), which interpret JS on-chip, DUANYAN ships deterministic native firmware (memory & timing known at compile time)
-- **Multi-platform** — One codebase, six hardware targets (incl. a custom ISA)
+- **Multi-platform** — One codebase, five maintained hardware targets (plus an archived custom ISA)
 - **TypeScript support** — Full type annotation stripping
 - **async/await** — Event-driven embedded programming
 - **AI runtime** — On-device gesture recognition (Duanyan engine)
@@ -229,7 +229,7 @@ cargo install --path . --locked
 ## Tech Stack
 
 - **Compiler**: Rust
-- **Custom ISA**: COUNPRE64 (16 registers, 32-bit instructions, 64-bit data)
+- **Custom ISA**: COUNPRE64 (16 registers, 32-bit instructions, 64-bit data; archived, internal only)
 - **AI Engine**: Duanyan (INT4 quantized, on-device inference)
 - **Package Format**: `.duanyan` archives
 
@@ -243,4 +243,3 @@ MIT © duanyan-lang
 
 - [npm](https://www.npmjs.com/package/@duanyan-lang/duanyan)
 - [Issues](https://github.com/duanyan-lang/duanyan/issues)
-- [Homepage](https://duanyan-lang.com) · [Documentation](https://duanyan.dev) · [Community](https://duanyan.org)
